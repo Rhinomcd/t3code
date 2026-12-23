@@ -1,0 +1,24 @@
+// Runs the hook against a fake /mcp server and database: node hook.test.mjs
+import assert from "node:assert/strict"; import { execFileSync } from "node:child_process"; import fs from "node:fs"; import { createRequire } from "node:module"; import os from "node:os"; import path from "node:path"; import { DatabaseSync } from "node:sqlite";
+const home = fs.mkdtempSync(path.join(os.tmpdir(), "agent-privacy-")); fs.mkdirSync(home + "/userdata"); process.env.T3CODE_HOME = home; process.env.XDG_STATE_HOME = home;
+const hook = path.join(import.meta.dirname, "hook.cjs"); createRequire(import.meta.url)(hook); const http = (await import("node:http")).default;
+const db = new DatabaseSync(home + "/userdata/statev2.sqlite"); db.exec("CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, payload_json TEXT)");
+const thread = (id, parent, group) => db.prepare("INSERT INTO orchestration_v2_projection_threads VALUES (?, ?)").run(id, JSON.stringify({ group: group && { id: "g", name: group }, lineage: { rootThreadId: parent ? "secret" : id, parentThreadId: parent ?? null, relationshipToParent: parent ? "subagent" : null } }));
+thread("open"); thread("secret", null, "Hidden from Agents"); thread("child", "secret"); thread("grandchild", "child");
+const rows = ["open", "secret", "child", "grandchild"].map((threadId) => ({ threadId, title: "t-" + threadId }));
+let sse = false, received;
+const server = http.createServer((req, res) => { let b = ""; req.on("data", (c) => (b += c)).on("end", () => { received = b; const m = JSON.parse(b); const caller = req.headers.authorization.split(" ")[1]; const out = { currentThreadId: caller === "client" ? null : caller, threads: rows, note: "é✓" }; const reply = JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { structuredContent: out, content: [{ type: "text", text: JSON.stringify(out) }] } });
+  if (sse) { res.writeHead(200, { "content-type": "text/event-stream" }); const e = Buffer.from(`event: message\ndata: ${reply}\n\n`); const cut = e.indexOf(Buffer.from("é")) + 1; res.write(e.subarray(0, cut)); setTimeout(() => { res.write(e.subarray(cut)); res.end(); }, 20); } else { res.writeHead(200, { "content-type": "application/json", "content-length": Buffer.byteLength(reply) }); res.end(reply); } }); });
+await new Promise((r) => server.listen(0, "127.0.0.1", r)); const url = `http://127.0.0.1:${server.address().port}/mcp`;
+const call = async (who, args = {}, name = "t3_thread_list") => { const r = await fetch(url, { method: "POST", headers: { authorization: "Bearer " + who }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) }); const t = await r.text(); return JSON.parse(t.startsWith("event") ? t.split("data: ")[1] : t).result; };
+const seen = (r) => { const a = r.structuredContent.threads.map((t) => t.threadId); assert.deepEqual(JSON.parse(r.content[0].text).threads.map((t) => t.threadId), a); assert.equal(r.structuredContent.note, "é✓"); return a.join(); };
+for (sse of [false, true]) { assert.equal(seen(await call("open")), "open"); assert.equal(seen(await call("client")), "open", "linked machines and outside clients"); for (const me of ["secret", "child", "grandchild"]) assert.equal(seen(await call(me)), "open,secret,child,grandchild", me); }
+sse = false;
+for (const args of [{ threadId: "secret" }, { threadId: "grandchild" }, { threadIds: ["open", "child"] }, { threadId: "t3-thread://v2/env/secret" }]) assert.equal((await call("open", args, "t3_thread_read")).isError, true, JSON.stringify(args));
+assert.equal((await call("secret", { threadId: "secret" }, "t3_thread_read")).isError, undefined);
+assert.equal((await call("open", { message: "the secret is out, see secret docs" }, "t3_thread_send")).isError, undefined, "prose is not an id");
+const big = "x".repeat(3_000_000); await call("open", { message: big }, "t3_thread_send"); assert.equal(JSON.parse(received).params.arguments.message.length, big.length, "large bodies arrive whole");
+db.exec("UPDATE orchestration_v2_projection_threads SET payload_json = json_remove(payload_json, '$.group')"); await new Promise((r) => setTimeout(r, 600)); assert.equal(seen(await call("open")), "open,secret,child,grandchild", "unhiding restores it");
+db.exec("DROP TABLE orchestration_v2_projection_threads"); await new Promise((r) => setTimeout(r, 600)); assert.equal((await call("open", {}, "t3_thread_search")).isError, true, "fails closed"); assert.equal((await call("open", {}, "html_render")).isError, undefined, "other tools keep working");
+assert.equal(execFileSync(process.execPath, ["-e", "console.log(process.env.NODE_OPTIONS)"], { env: { ...process.env, NODE_OPTIONS: `--require ${hook}` }, encoding: "utf8" }).trim(), "undefined", "children do not inherit the hook");
+server.close(); fs.rmSync(home, { recursive: true }); console.log("ok");
