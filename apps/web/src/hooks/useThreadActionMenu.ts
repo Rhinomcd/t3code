@@ -16,6 +16,7 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import { canSnooze, effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
 import {
+  AGENT_HIDDEN_THREAD_TAG,
   AuthOrchestrationOperateScope,
   type ScopedThreadRef,
   type ThreadId,
@@ -101,6 +102,7 @@ export function useThreadActionMenu(input: {
     pinThread,
     confirmAndUnpinThread,
     setThreadAutoSettle,
+    setThreadHiddenFromAgents,
     archiveThread,
     deleteThread,
     markThreadUnread,
@@ -166,6 +168,7 @@ export function useThreadActionMenu(input: {
         isSnoozed: supports.snooze && effectiveSnoozed(thread, { now: now.toISOString() }),
         canSnoozeNow: canSnooze(thread, { now: now.toISOString() }),
         isRegeneratingTitle,
+        isHiddenFromAgents: thread.source.tags?.includes(AGENT_HIDDEN_THREAD_TAG) === true,
         isRunning: !threadRuntimeCanArchive(thread.runtime),
         hasCompletedRun: canMarkLatestRunUnread(thread.latestRun, thread.source),
         supports,
@@ -307,6 +310,16 @@ export function useThreadActionMenu(input: {
           );
           return;
         }
+        case "hide-from-agents":
+          await reportFailure(m(msg("Failed to hide thread from agents")), () =>
+            setThreadHiddenFromAgents(threadRef, true),
+          );
+          return;
+        case "show-to-agents":
+          await reportFailure(m(msg("Failed to show thread to agents")), () =>
+            setThreadHiddenFromAgents(threadRef, false),
+          );
+          return;
         case "auto-settle:enabled":
         case "auto-settle:disabled":
           await reportFailure(m(msg("Failed to update auto-settle")), () =>

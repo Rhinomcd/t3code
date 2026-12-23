@@ -652,7 +652,10 @@ export class ThreadSearch extends Context.Service<
      * palette ranks them, then message matches for the remaining threads.
      */
     readonly searchThreads: (
-      input: OrchestrationSearchThreadsInput & { readonly projectId?: ProjectId | undefined },
+      input: OrchestrationSearchThreadsInput & {
+        readonly projectId?: ProjectId | undefined;
+        readonly excludedThreadIds?: ReadonlySet<ThreadId>;
+      },
     ) => Effect.Effect<{ readonly matches: ReadonlyArray<ThreadSearchHit> }, ThreadSearchError>;
     /**
      * The settled threads before `before` that clients omitting older settled threads should
@@ -1162,13 +1165,15 @@ export const make = Effect.gen(function* () {
     // Agents call this rarely, and a project has hundreds of threads, not
     // millions, so ranking every active thread in memory stays cheap.
     const rows = yield* read(titleCandidates({ projectId: input.projectId ?? null }));
-    const { subjects: candidates, kept } = yield* reuseSubjects(
+    const { subjects, kept } = yield* reuseSubjects(
       rows,
       titleCandidateSubjects,
       () => true,
       titleCandidateSubject,
     );
     titleCandidateSubjects = kept;
+    const excluded = input.excludedThreadIds ?? new Set<ThreadId>();
+    const candidates = subjects.filter((subject) => !excluded.has(subject.base.id));
     const titleById = new Map(
       candidates.map((subject) => [subject.base.id, subject.title] as const),
     );
@@ -1192,7 +1197,7 @@ export const make = Effect.gen(function* () {
       query: input.query,
       limit: 50,
       projectIds: input.projectId === undefined ? null : [input.projectId],
-      excludedThreadIds: shown,
+      excludedThreadIds: shown.union(excluded),
       picks: false,
     });
     const messageHits = matches

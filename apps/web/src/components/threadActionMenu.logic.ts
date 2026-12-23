@@ -24,6 +24,8 @@ export type ThreadActionMenuId =
   | "rename"
   | "regenerate-title"
   | "mark-unread"
+  | "hide-from-agents"
+  | "show-to-agents"
   | "organize"
   | "hand-off"
   | "share-guest"
@@ -121,6 +123,7 @@ export interface ThreadActionMenuState {
   readonly isSnoozed: boolean;
   readonly canSnoozeNow: boolean;
   readonly isRegeneratingTitle: boolean;
+  readonly isHiddenFromAgents: boolean;
   /** Archive rejects attached providers, so disable it while running. */
   readonly isRunning: boolean;
   /** The server marks unread against the latest run's completion, so in-flight runs cannot be. */
@@ -317,6 +320,15 @@ function copyChildren(
   ];
 }
 
+function agentVisibilityItem(
+  hidden: boolean,
+  resolve: MessageResolver,
+): ContextMenuItem<ThreadActionMenuId> {
+  return hidden
+    ? { id: "show-to-agents", label: resolve(msg("Show to agents")) }
+    : { id: "hide-from-agents", label: resolve(msg("Hide from agents")) };
+}
+
 /** Joins groups of items with a separator before each group after the first non-empty one. */
 export function joinMenuGroups<T extends string>(
   groups: ReadonlyArray<ReadonlyArray<ContextMenuItem<T>>>,
@@ -481,6 +493,7 @@ export function buildSidebarThreadMenuItems(
             },
           ]
         : []),
+      agentVisibilityItem(state.isHiddenFromAgents, resolve),
       ...submenuOrSingle(
         {
           id: "organize",
@@ -625,6 +638,10 @@ export function buildThreadActionMenuItems(
     ...(state.hasCompletedRun && !state.isRunning
       ? [{ id: "mark-unread" as const, label: resolve(msg("Mark unread")), icon: "mail-open" }]
       : []),
+    {
+      ...agentVisibilityItem(state.isHiddenFromAgents, resolve),
+      icon: state.isHiddenFromAgents ? "eye" : "eye-off",
+    },
     ...(state.canShareWithGuest
       ? [{ id: "share-guest" as const, label: resolve(msg("Share with guest")), icon: "user-plus" }]
       : []),

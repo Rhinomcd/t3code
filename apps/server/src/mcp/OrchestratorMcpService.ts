@@ -129,6 +129,7 @@ import {
 } from "../orchestration-v2/RestartBackgroundNote.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import { placeholderThreadTitle } from "../orchestration-v2/placeholderThreadTitle.ts";
+import { assertNotHiddenFrom, threadsHiddenFrom } from "./agentHiddenThreads.ts";
 import { firstLineTitle } from "./firstLineTitle.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
@@ -1727,6 +1728,7 @@ const make = Effect.gen(function* () {
         `Thread ${threadId} was not found.`,
       );
     }
+    yield* assertNotHiddenFrom(threadManagement, scope.thread?.threadId, threadId);
     // Keeps legacy import and project validation; callers read only the thread row.
     return yield* threadManagement
       .getProjectThreadRecords({ projectId: shell.projectId, threadId }, [])
@@ -1836,6 +1838,7 @@ const make = Effect.gen(function* () {
         `Thread ${threadId} is no longer available.`,
       );
     }
+    yield* assertNotHiddenFrom(threadManagement, scope.thread?.threadId, shell.id);
     const input = { projectId: shell.projectId, threadId: shell.id };
     // Acknowledging a caller's child-task result matches it against every run and transfer.
     if (
@@ -4023,6 +4026,7 @@ const make = Effect.gen(function* () {
             );
       const cursor = input.cursor ?? 0;
       const limit = input.limit ?? DEFAULT_THREAD_LIST_LIMIT;
+      const hidden = yield* threadsHiddenFrom(threadManagement, parent?.thread.id);
       const unfiltered =
         !archived &&
         threadId === undefined &&
@@ -4033,7 +4037,7 @@ const make = Effect.gen(function* () {
         input.snoozed === undefined;
       const listing = unfiltered
         ? yield* threadManagement
-            .listActiveThreadPage({ projectId, cursor, limit })
+            .listActiveThreadPage({ projectId, cursor, limit, excludedThreadIds: hidden })
             .pipe(Effect.mapError(listFailure))
         : yield* threadManagement
             .listProjectThreads({
@@ -4078,6 +4082,7 @@ const make = Effect.gen(function* () {
         const titleContains =
           input.titleContains === undefined ? undefined : foldSearchText(input.titleContains);
         const candidates = listing
+          .filter((thread) => !hidden.has(thread.id))
           .filter(
             (thread) =>
               input.settled === undefined || threadSettlement(thread).settled === input.settled,

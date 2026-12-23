@@ -98,6 +98,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import type { McpInvocationScope } from "./McpInvocationContext.ts";
 import { idleThreadProjection, liveThreadShell } from "./McpToolAccess.testkit.ts";
+import { threadsHiddenFrom } from "./agentHiddenThreads.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
 import { resolveRuntimeMode, taskPrompt } from "./delegatedTaskModes.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -4745,6 +4746,61 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService thread list", (it) => {
       assert.isFalse(active.threads.some((thread) => thread.threadId === "thread:a-archived"));
     }).pipe(Effect.provide(service)),
   );
+
+  it.effect("keeps a thread hidden from agents out of lists and reads, except for its own", () => {
+    const secret = shell("thread:secret", "project:a", false);
+    const child: OrchestrationV2ThreadShell = {
+      ...shell("thread:secret-child", "project:a", false),
+      lineage: {
+        parentThreadId: secret.id,
+        rootThreadId: secret.id,
+        relationshipToParent: "subagent",
+      },
+    };
+    const threads = [secret, child, shell("thread:open", "project:a", false)];
+    const threadManagement = {
+      listAgentHiddenThreads: () =>
+        Effect.succeed([
+          { threadId: secret.id, hiddenBy: secret.id, subagentOf: null },
+          { threadId: child.id, hiddenBy: secret.id, subagentOf: secret.id },
+        ]),
+    };
+    const hiding = layerOrchestratorMcp({
+      wrapThreads: (real) =>
+        ThreadManagementService.ThreadManagementService.of({
+          ...real,
+          ...threadManagement,
+          getThreadShell: (threadId) =>
+            Effect.succeed(threads.find((thread) => thread.id === threadId) ?? null),
+          listProjectThreads: () => Effect.succeed(threads),
+          getShellSnapshot: (options) =>
+            Effect.succeed(
+              makeShellSnapshot(
+                threads.filter((thread) => options?.threadIds?.includes(thread.id) ?? true),
+              ),
+            ),
+        }),
+    });
+    return Effect.gen(function* () {
+      const mcp = yield* OrchestratorMcpService.OrchestratorMcpService;
+      const listed = yield* mcp.listThreads(client, { allProjects: true, settled: false });
+      assert.deepStrictEqual(
+        [listed.threads.map((thread) => thread.threadId), listed.total],
+        [["thread:open"], 1],
+      );
+      for (const threadId of [secret.id, child.id]) {
+        const read = yield* mcp.readThread(client, { threadId }).pipe(Effect.flip);
+        assert.equal(read.code, "capability_denied");
+      }
+      const hiddenFrom = (callerId: string) =>
+        threadsHiddenFrom(threadManagement, ThreadId.make(callerId)).pipe(
+          Effect.map((hidden) => [...hidden]),
+        );
+      assert.deepStrictEqual(yield* hiddenFrom("thread:open"), [secret.id, child.id]);
+      assert.deepStrictEqual(yield* hiddenFrom(secret.id), []);
+      assert.deepStrictEqual(yield* hiddenFrom(child.id), []);
+    }).pipe(Effect.provide(hiding));
+  });
 
   it.effect("does not list the copy of a moved thread as an ordinary active thread", () => {
     const destinationThreadId = ThreadId.make("thread:import:moved");

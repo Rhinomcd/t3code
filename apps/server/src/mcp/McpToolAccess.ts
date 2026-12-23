@@ -26,6 +26,7 @@ import {
 } from "../orchestration-v2/DispatchModeLimit.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as ToolFailures from "./ToolFailures.ts";
+import { assertNotHiddenFrom } from "./agentHiddenThreads.ts";
 import {
   assertFullAccessNamingLink,
   assertNotLinked,
@@ -252,6 +253,7 @@ export const writesThreads = <P, A, E, R>(
           if (target !== null && target.deletedAt === null) {
             yield* assertTargetWithinLimits(caller.limits, target, caller.scope.client);
             yield* assertSameLink(caller, target);
+            yield* assertNotHiddenFrom(caller.threads, caller.scope.thread?.threadId, threadId);
           }
         }
         // Modes can rise after this check; the orchestrator rechecks under lock and records refusal before handlers wrap errors.

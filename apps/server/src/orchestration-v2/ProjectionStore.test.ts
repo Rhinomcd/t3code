@@ -2,6 +2,7 @@ import * as NodeSqlite from "node:sqlite";
 
 import { assert, it, vi } from "@effect/vitest";
 import {
+  AGENT_HIDDEN_THREAD_TAG,
   EnvironmentId,
   EventId,
   GuestShareId,
@@ -7852,6 +7853,46 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           expected.slice(cursor, cursor + 1),
         );
       }
+
+      // Hiding a thread from agents takes its subagents along, but not a fork made before the tag.
+      const grandchildId = ThreadId.make("thread:sql-project-shell:grandchild");
+      yield* projectionStore.apply(
+        threadCreatedEvent(
+          `event:${grandchildId}:created`,
+          makeThread(grandchildId, DateTime.makeUnsafe(now), {
+            projectId,
+            lineage: {
+              parentThreadId: childId,
+              rootThreadId: activeThreadId,
+              relationshipToParent: "subagent",
+            },
+          }),
+        ),
+      );
+      assert.deepEqual(yield* projectionStore.listAgentHiddenThreads(), []);
+      yield* sql`UPDATE orchestration_v2_projection_threads
+        SET payload_json = json_set(payload_json, '$.tags', json_array(${AGENT_HIDDEN_THREAD_TAG}))
+        WHERE thread_id = ${activeThreadId}`;
+      const hidden = yield* projectionStore.listAgentHiddenThreads();
+      assert.sameDeepMembers(
+        [...hidden],
+        [
+          { threadId: activeThreadId, hiddenBy: activeThreadId, subagentOf: null },
+          { threadId: childId, hiddenBy: activeThreadId, subagentOf: activeThreadId },
+          { threadId: grandchildId, hiddenBy: activeThreadId, subagentOf: childId },
+        ],
+      );
+      const visiblePage = yield* projectionStore.listActiveThreadPage({
+        projectId,
+        cursor: 0,
+        limit: 10,
+        excludedThreadIds: new Set(hidden.map((thread) => thread.threadId)),
+      });
+      assert.equal(visiblePage.total, 1);
+      assert.deepEqual(
+        visiblePage.threads.map(({ id }) => id),
+        [forkThreadId],
+      );
     }),
   );
 

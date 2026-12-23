@@ -243,6 +243,7 @@ import {
   type ActiveThreadListEntry,
   type ActiveThreadPage,
   type ActiveThreadPageQuery,
+  type AgentHiddenThread,
   type OlderSettledThreadsQuery,
   type ShellSnapshotOptions,
 } from "./ProjectionStore.ts";
@@ -668,6 +669,10 @@ export interface OrchestratorV2Shape {
     threadId?: ThreadId,
     archived?: boolean,
   ) => Effect.Effect<ReadonlyArray<ActiveThreadListEntry>, OrchestratorV2Error>;
+  readonly listAgentHiddenThreads: () => Effect.Effect<
+    ReadonlyArray<AgentHiddenThread>,
+    OrchestratorV2Error
+  >;
   readonly listActiveThreadPage: (
     query: ActiveThreadPageQuery,
   ) => Effect.Effect<ActiveThreadPage, OrchestratorV2Error>;
@@ -21061,6 +21066,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           .pipe(Effect.mapError(shellProjectionError));
       },
     ),
+    listAgentHiddenThreads: Effect.fn("OrchestratorV2.listAgentHiddenThreads")(function () {
+      return projectionStore.listAgentHiddenThreads().pipe(Effect.mapError(shellProjectionError));
+    }),
     listActiveThreadPage: Effect.fn("OrchestratorV2.listActiveThreadPage")(function (query) {
       return projectionStore
         .listActiveThreadPage(query)

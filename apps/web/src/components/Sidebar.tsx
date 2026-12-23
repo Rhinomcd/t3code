@@ -75,6 +75,7 @@ import {
   scopedThreadKey,
 } from "@t3tools/client-runtime/environment";
 import {
+  AGENT_HIDDEN_THREAD_TAG,
   AuthOrchestrationOperateScope,
   type ContextMenuSource,
   type ScopedThreadRef,
@@ -1052,6 +1053,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     pinThread,
     unpinThread,
     confirmAndUnpinThread,
+    setThreadHiddenFromAgents,
     requestThreadGroupUnpinConfirmation,
     requestThreadsUnpinConfirmation,
     turnThreadIntoProject,
@@ -2339,6 +2341,23 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       }
     })();
   };
+  const attemptSetHiddenFromAgents = (threadRef: ScopedThreadRef, hidden: boolean) => {
+    void (async () => {
+      const result = await setThreadHiddenFromAgents(threadRef, hidden);
+      if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+        const error = squashAtomCommandFailure(result);
+        toastManager.add(
+          stackedThreadToast({
+            type: "error",
+            title: hidden
+              ? gt`Failed to hide thread from agents`
+              : gt`Failed to show thread to agents`,
+            description: thrownErrorMessage(error, messages) ?? gt`An error occurred.`,
+          }),
+        );
+      }
+    })();
+  };
   const attemptUnpin = (
     threadRef: ScopedThreadRef,
     confirmation?: ReturnType<typeof requestThreadGroupUnpinConfirmation>,
@@ -3427,6 +3446,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                 isSnoozed,
                 canSnoozeNow: canSnooze(thread, { now: new Date().toISOString() }),
                 isRegeneratingTitle,
+                isHiddenFromAgents: thread.source.tags?.includes(AGENT_HIDDEN_THREAD_TAG) === true,
                 isRunning: !threadRuntimeCanArchive(thread.runtime),
                 hasCompletedRun: canMarkLatestRunUnread(thread.latestRun, thread.source),
                 canShareWithGuest: appAtomRegistry.get(
@@ -3505,6 +3525,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             return;
           case "unpin":
             attemptUnpin(threadRef);
+            return;
+          case "hide-from-agents":
+          case "show-to-agents":
+            attemptSetHiddenFromAgents(threadRef, clicked.value === "hide-from-agents");
             return;
           case "turn-into-project": {
             const result = await turnThreadIntoProject(threadRef);

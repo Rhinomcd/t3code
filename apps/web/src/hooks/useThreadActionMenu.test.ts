@@ -74,6 +74,7 @@ vi.mock("../state/entities", () => ({
     lineage: { relationshipToParent: null },
     runtime: null,
     latestRun: state.latestRun,
+    source: { tags: [] },
   }),
   readProjects: () => [{ id: "project", environmentId: "secondary" }],
 }));

@@ -3,6 +3,7 @@ import {
   isIntermediateCheckpointBaseline,
   isOrchestrationV2WorkActive,
   findProviderHandoffAtRewindBoundary,
+  AGENT_HIDDEN_THREAD_TAG,
   applyOrchestrationV2ThreadVisit,
   pendingGuestMessageCount,
   ProviderRequestKind,
@@ -851,8 +852,18 @@ export type ActiveThreadListEntry = Pick<
   | "updatedAt"
 >;
 
+/** A thread the user hid from agents, or a subagent below one. */
+export interface AgentHiddenThread {
+  readonly threadId: ThreadId;
+  /** The tagged thread this one is hidden by, itself included. */
+  readonly hiddenBy: ThreadId;
+  /** The thread that runs this one as its subagent. */
+  readonly subagentOf: ThreadId | null;
+}
+
 export interface ActiveThreadPageQuery {
   readonly projectId: ProjectId | null;
+  readonly excludedThreadIds?: ReadonlySet<ThreadId>;
   readonly cursor: number;
   readonly limit: number;
 }
@@ -1018,6 +1029,10 @@ export interface ProjectionStoreV2Shape {
     threadId?: ThreadId,
     archived?: boolean,
   ) => Effect.Effect<ReadonlyArray<ActiveThreadListEntry>, ProjectionStoreV2Error>;
+  readonly listAgentHiddenThreads: () => Effect.Effect<
+    ReadonlyArray<AgentHiddenThread>,
+    ProjectionStoreV2Error
+  >;
   readonly listActiveThreadPage: (
     query: ActiveThreadPageQuery,
   ) => Effect.Effect<ActiveThreadPage, ProjectionStoreV2Error>;
@@ -14380,9 +14395,58 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       }));
     }, Effect.mapError(shellSnapshotReadError));
 
+    const listAgentHiddenThreads: ProjectionStoreV2Shape["listAgentHiddenThreads"] = Effect.fn(
+      "ProjectionStore.listAgentHiddenThreads",
+    )(function* () {
+      const field = (alias: string, path: string) =>
+        sql.literal(
+          `CASE WHEN json_valid(${alias}.payload_json) THEN json_extract(${alias}.payload_json, '${path}') END`,
+        );
+      // `instr` skips parsing the payloads of untagged threads. Subagents share their parent's root,
+      // so the root index bounds each step down.
+      const rows = yield* sql<{
+        readonly thread_id: string;
+        readonly hidden_by: string;
+        readonly subagent_of: string | null;
+      }>`
+        WITH RECURSIVE hidden(thread_id, hidden_by, subagent_of, root_id) AS (
+          SELECT
+            t.thread_id,
+            t.thread_id,
+            CASE WHEN ${field("t", "$.lineage.relationshipToParent")} = 'subagent'
+              THEN ${field("t", "$.lineage.parentThreadId")} END,
+            ${field("t", "$.lineage.rootThreadId")}
+          FROM orchestration_v2_projection_threads t
+          WHERE instr(t.payload_json, ${AGENT_HIDDEN_THREAD_TAG}) > 0
+            AND json_valid(t.payload_json)
+            AND EXISTS (
+              SELECT 1 FROM json_each(t.payload_json, '$.tags')
+              WHERE value = ${AGENT_HIDDEN_THREAD_TAG}
+            )
+          UNION
+          SELECT child.thread_id, hidden.hidden_by, hidden.thread_id, hidden.root_id
+          FROM hidden
+          CROSS JOIN orchestration_v2_projection_threads child
+            ON ${field("child", "$.lineage.rootThreadId")} = hidden.root_id
+          WHERE ${field("child", "$.lineage.parentThreadId")} = hidden.thread_id
+            AND ${field("child", "$.lineage.relationshipToParent")} = 'subagent'
+        )
+        SELECT thread_id, hidden_by, subagent_of FROM hidden
+      `;
+      return rows.map((row) => ({
+        threadId: ThreadId.make(row.thread_id),
+        hiddenBy: ThreadId.make(row.hidden_by),
+        subagentOf: row.subagent_of === null ? null : ThreadId.make(row.subagent_of),
+      }));
+    }, Effect.mapError(shellSnapshotReadError));
+
     const listActiveThreadPage: ProjectionStoreV2Shape["listActiveThreadPage"] = Effect.fn(
       "ProjectionStore.listActiveThreadPage",
-    )(function* ({ projectId, cursor, limit }) {
+    )(function* ({ projectId, cursor, limit, excludedThreadIds }) {
+      const exclusion =
+        excludedThreadIds === undefined || excludedThreadIds.size === 0
+          ? sql``
+          : sql`AND t.thread_id NOT IN ${sql.in([...excludedThreadIds])}`;
       const projectFilter =
         projectId === null
           ? sql``
@@ -14405,6 +14469,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
             AND ${indexedField("$.lineage.sideChat")} IS NOT 1
             ${projectFilter}
+            ${exclusion}
         ), page AS MATERIALIZED (
           SELECT updated_at FROM active ORDER BY updated_at DESC LIMIT ${limit} OFFSET ${cursor}
         ), counts AS (
@@ -14695,6 +14760,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       findWelcomeThreadId: readOnReader(findWelcomeThreadId),
       listActiveShellIndex: readOnReader(listActiveShellIndex),
       listActiveThreads: readOnReader(listActiveThreads),
+      listAgentHiddenThreads: readOnReader(listAgentHiddenThreads),
       listActiveThreadPage: readOnReader(listActiveThreadPage),
       readShellSnapshot: readOnReader(readShellSnapshot),
       listOlderSettledThreads: readOnReader(listOlderSettledThreads),

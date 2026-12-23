@@ -1162,6 +1162,17 @@ it.layer(layerTest)("ThreadSearch.searchThreads", (it) => {
           [messageOnly, "user"],
         ],
       );
+      // Excluded threads match by neither title nor message, and give up their slots.
+      const withoutExcluded = yield* search.searchThreads({
+        query: "auth",
+        projectId: project,
+        limit: 3,
+        excludedThreadIds: new Set([wordStart, messageOnly]),
+      });
+      assert.deepEqual(
+        withoutExcluded.matches.map((match) => match.threadId),
+        [midWord],
+      );
       // With one slot, an exact title keeps it.
       assert.deepEqual(
         (yield* search.searchThreads({ query: "auth", projectId: project, limit: 1 })).matches.map(

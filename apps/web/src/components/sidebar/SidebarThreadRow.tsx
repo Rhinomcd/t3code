@@ -33,6 +33,7 @@ import {
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { secondTick, toServerClock } from "@t3tools/client-runtime/clock";
 import {
+  AGENT_HIDDEN_THREAD_TAG,
   AuthOrchestrationOperateScope,
   type ContextMenuSource,
   type EnvironmentId,
@@ -53,6 +54,7 @@ import {
   CircleDashedIcon,
   CircleDotDashedIcon,
   ClockIcon,
+  EyeOffIcon,
   FolderGit2Icon,
   GitBranchIcon,
   PinIcon,
@@ -1545,6 +1547,20 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     )
   ) : null;
 
+  const agentHiddenIndicator =
+    thread.source.tags?.includes(AGENT_HIDDEN_THREAD_TAG) === true ? (
+      <SharedTooltipTrigger
+        render={<span className="inline-flex shrink-0 items-center" />}
+        label={<T>Hidden from agents</T>}
+      >
+        <EyeOffIcon
+          aria-label={gt`Hidden from agents`}
+          role="img"
+          className="size-3 shrink-0 text-muted-foreground/65"
+        />
+      </SharedTooltipTrigger>
+    ) : null;
+
   const hostPressureIcon = (
     <SidebarThreadHostPressureIcon environmentId={thread.environmentId} threadId={thread.id} />
   );
@@ -2010,6 +2026,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               titleLineItems
             ) : null}
             {pinIndicator}
+            {agentHiddenIndicator}
             {hostPressureIcon}
             {multiline || !shows("terminals") ? null : terminalStatusIcon}
             {multiline || !shows("issues") ? null : issueBadge}
@@ -2234,6 +2251,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               {/* Left of the status slot, the pin would slide when hover swaps the
                   label for the wider row controls. */}
               {pinIndicator}
+              {agentHiddenIndicator}
               {hostPressureIcon}
               {renderLine("top", topTokens.slice(leadingTopTokens))}
             </div>
