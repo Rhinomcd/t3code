@@ -23,8 +23,9 @@ const STATE_DIR = path.join(
 
 // Providers, terminals and tools the backend starts must not inherit this hook.
 if (process.env.NODE_OPTIONS) {
+  const paths = [__filename, process.env.T3CODE_AGENT_PRIVACY_HOOK].filter(Boolean);
   const rest = process.env.NODE_OPTIONS.replace(/--require[= ]("[^"]*"|\S+)/g, (option) =>
-    option.includes(__filename) ? "" : option,
+    paths.some((file) => option.includes(file)) ? "" : option,
   ).trim();
   if (rest) process.env.NODE_OPTIONS = rest;
   else delete process.env.NODE_OPTIONS;
@@ -41,68 +42,65 @@ const THREADS = "orchestration_v2_projection_threads";
 const field = (name) => `json_extract(payload_json, '$.${name}')`;
 // The CASE is the expression T3 Code indexes, so finding a hidden thread's subagents is a lookup.
 const QUERIES = {
-  grouped: `SELECT thread_id AS id, ${field("lineage.rootThreadId")} AS root,
+  grouped: `SELECT thread_id AS id, ${field("title")} AS title, ${field("lineage.rootThreadId")} AS root,
       ${field("lineage.parentThreadId")} AS parent, ${field("lineage.relationshipToParent")} AS relation
     FROM ${THREADS} WHERE payload_json LIKE '%' || ?1 || '%' AND lower(trim(${field("group.name")})) = ?1`,
-  subagents: `SELECT thread_id AS id, ${field("lineage.parentThreadId")} AS parent FROM ${THREADS}
+  subagents: `SELECT thread_id AS id, ${field("title")} AS title, ${field("lineage.parentThreadId")} AS parent
+    FROM ${THREADS}
     WHERE CASE WHEN json_valid(payload_json) THEN ${field("lineage.rootThreadId")} END = ?
       AND ${field("lineage.relationshipToParent")} = 'subagent'`,
   scheduled: `SELECT task_id AS id, thread_id AS thread, json_extract(created_from_json, '$.threadId') AS creator
     FROM scheduled_tasks`,
   inProject: `SELECT thread_id AS id FROM ${THREADS} WHERE project_id = ?`,
-  anyGroup: `SELECT 1 FROM ${THREADS} WHERE ${field("group.name")} IS NOT NULL LIMIT 1`,
 };
-const HID_BEFORE = path.join(STATE_DIR, "has-hidden-threads");
+// T3 Code indexes the group field. Without that index groups have moved, and an empty answer from
+// the queries above would not mean that nothing is hidden.
+const GROUP_INDEX = `SELECT 1 FROM sqlite_master WHERE type = 'index' AND tbl_name = '${THREADS}'
+  AND sql LIKE '%$.group.%'`;
 
+let db;
 let statements;
-let layoutChecked = false;
-let cached = { at: -Infinity, rows: [] };
+let cached = { at: -Infinity };
 /** Throws when the database cannot answer; callers then refuse. */
 const query = (read) => {
   try {
     if (!statements) {
       const { DatabaseSync } = require("node:sqlite");
-      const db = new DatabaseSync(databasePath(), { readOnly: true });
+      db = new DatabaseSync(databasePath(), { readOnly: true });
       db.exec("PRAGMA busy_timeout = 1000");
+      if (!db.prepare(GROUP_INDEX).get()) throw new Error("thread groups are stored differently");
       statements = Object.fromEntries(
         Object.entries(QUERIES).map(([name, sql]) => [name, db.prepare(sql)]),
       );
     }
     return read(statements);
   } catch (error) {
-    statements = undefined;
+    db?.close();
+    db = statements = undefined;
     throw error;
   }
 };
 
-const readHiddenRows = ({ grouped, subagents, scheduled, anyGroup }) => {
+const readHiddenRows = ({ grouped, subagents, scheduled }) => {
   const seeds = grouped.all(HIDDEN_GROUP);
-  if (!layoutChecked) {
-    if (seeds.length > 0) {
-      fs.mkdirSync(STATE_DIR, { recursive: true });
-      fs.writeFileSync(HID_BEFORE, "");
-    } else if (fs.existsSync(HID_BEFORE) && anyGroup.all().length === 0) {
-      throw new Error(`no thread has a group any more; if that is right, delete ${HID_BEFORE}`);
-    }
-    layoutChecked = seeds.length > 0 || !fs.existsSync(HID_BEFORE);
-  }
   if (seeds.length === 0) return [];
   const children = new Map();
   for (const root of new Set(seeds.map((seed) => seed.root))) {
-    for (const { id, parent } of subagents.all(root)) {
+    for (const { id, title, parent } of subagents.all(root)) {
       if (!children.has(parent)) children.set(parent, []);
-      children.get(parent).push(id);
+      children.get(parent).push({ id, title, subagentOf: parent });
     }
   }
   const rows = [];
   for (const seed of seeds) {
     const seen = new Set();
-    const queue = [{ id: seed.id, subagentOf: seed.relation === "subagent" ? seed.parent : null }];
+    const { id, title, relation, parent } = seed;
+    const queue = [{ id, title, subagentOf: relation === "subagent" ? parent : null }];
     for (const next of queue) {
       if (seen.has(next.id)) continue;
       seen.add(next.id);
       rows.push({ ...next, hiddenBy: seed.id });
-      for (const id of children.get(next.id) ?? []) queue.push({ id, subagentOf: next.id });
+      queue.push(...(children.get(next.id) ?? []));
     }
   }
   const byThread = Map.groupBy(rows, (row) => row.id);
@@ -117,22 +115,45 @@ const readHiddenRows = ({ grouped, subagents, scheduled, anyGroup }) => {
 /** One row per hidden thread or scheduled task, and the grouped thread that hides it. */
 const hiddenRows = () => {
   if (performance.now() - cached.at >= CACHE_MS) {
-    cached = { rows: query(readHiddenRows), at: performance.now() };
+    cached = { rows: query(readHiddenRows), at: performance.now(), blocked: new Map() };
   }
   return cached.rows;
+};
+
+/** The ways T3 Code spells an id in text and links, longest first so none leaves a remainder. */
+const spellingsOf = (id) => {
+  let decoded = id;
+  try {
+    decoded = decodeURIComponent(id);
+  } catch {}
+  const hosted = (text) =>
+    encodeURIComponent(text).replace(
+      /[.!~*'()]/g,
+      (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`,
+    );
+  const plain = [id, decoded, bareId(id)];
+  return [...new Set(plain.flatMap((text) => [text, encodeURIComponent(text), hosted(text)]))].sort(
+    (a, b) => b.length - a.length,
+  );
 };
 
 /** A hidden thread and its subagents still reach each other; a parent still reaches its subagent. */
 const blockedFor = (caller) => {
   const rows = hiddenRows();
+  const known = cached.blocked.get(caller);
+  if (known) return known;
   const family = new Set(rows.filter((row) => row.id === caller).map((row) => row.hiddenBy));
   const allowed = new Set(
     rows
       .filter((row) => caller && (family.has(row.hiddenBy) || row.subagentOf === caller))
       .map((row) => row.id),
   );
-  const ids = [...new Set(rows.map((row) => row.id))].filter((id) => !allowed.has(id));
-  return { ids, bare: new Set(ids.map(bareId)) };
+  const threads = [...new Map(rows.map((row) => [row.id, row])).values()]
+    .filter((row) => !allowed.has(row.id))
+    .map(({ id, title }) => ({ title, bare: bareId(id), spellings: spellingsOf(id) }));
+  const blocked = { threads, bare: new Set(threads.map((row) => row.bare)) };
+  cached.blocked.set(caller, blocked);
+  return blocked;
 };
 
 // ---- Who is calling ------------------------------------------------------------------------
@@ -157,11 +178,13 @@ const askCaller = (server, req, meta) =>
   new Promise((resolve) => {
     const headers = Object.fromEntries(
       Object.entries(req.headers).filter(
-        ([name]) => name === "authorization" || name === "accept" || name.startsWith("mcp-"),
+        ([name]) => name === "authorization" || name.startsWith("mcp-"),
       ),
     );
-    if (headers["mcp-name"]) headers["mcp-name"] = "t3_thread_list";
-    if (headers["mcp-method"]) headers["mcp-method"] = "tools/call";
+    if (headers["mcp-method"] || headers["mcp-name"]) {
+      headers["mcp-method"] = "tools/call";
+      headers["mcp-name"] = "t3_thread_list";
+    }
     const address = server.address();
     const failed = (reason) => {
       log(`could not tell which thread is calling: ${reason}`);
@@ -174,7 +197,12 @@ const askCaller = (server, req, meta) =>
         path: "/mcp",
         method: "POST",
         timeout: 15_000,
-        headers: { ...headers, "content-type": "application/json", [PROBE_HEADER]: probeSecret },
+        headers: {
+          ...headers,
+          accept: "application/json, text/event-stream",
+          "content-type": "application/json",
+          [PROBE_HEADER]: probeSecret,
+        },
       },
       (response) => {
         let body = "";
@@ -207,13 +235,15 @@ const askCaller = (server, req, meta) =>
     );
   });
 
-const callerOf = (server, req, meta) => {
+const callerOf = (server, req, meta, { again = false } = {}) => {
   const key = createHash("sha256").update(String(req.headers.authorization)).digest("hex");
-  if (!callers.has(key)) {
+  if (again || !callers.has(key)) {
     if (callers.size > 2000) callers.clear();
     const asking = askCaller(server, req, meta);
     callers.set(key, asking);
-    void asking.then(({ known }) => known || callers.delete(key));
+    void asking.then(({ known }) => {
+      if (!known && callers.get(key) === asking) callers.delete(key);
+    });
   }
   return callers.get(key);
 };
@@ -221,7 +251,7 @@ const callerOf = (server, req, meta) => {
 // ---- What the caller may see ---------------------------------------------------------------
 
 const LINK =
-  /^<?(?:\[.*\]\()?<?(?:t3-thread:\/\/|https?:\/\/\S*\/threads\/)([^\s<>()]*)>?\)?>?$/s;
+  /^<?(?:\[(?:\\.|[^\\[\]\r\n])*\]\()?<?(?:t3-thread:\/\/|https?:\/\/\S*\/threads\/)([^\s<>()]*)>?\)?>?$/;
 
 /** One spelling for every way T3 Code writes an id: raw, encoded, prefixed, or inside a link. */
 const bareId = (value) => {
@@ -280,58 +310,82 @@ const refusal = (message) => ({
   content: [{ type: "text", text: JSON.stringify({ code: "capability_denied", message }) }],
 });
 
-/** The message without anything hidden, or undefined for a notification about a hidden thread. */
-const filterMessage = (message, blocked) => {
+/** Prose may mention a hidden thread. The id goes, and its title where the two stand together. */
+const redact = (value, mentioned) => {
+  if (typeof value === "string") {
+    return mentioned.reduce((text, { title, spellings }) => {
+      if (!spellings.some((id) => text.includes(id))) return text;
+      const known = title?.length > 3 ? [...spellings, title] : spellings;
+      return known.reduce((out, name) => out.replaceAll(name, "[hidden thread]"), text);
+    }, value);
+  }
+  if (Array.isArray(value)) return value.map((entry) => redact(entry, mentioned));
+  if (typeof value !== "object" || value === null) return value;
+  return Object.fromEntries(
+    Object.entries(value).map(([key, entry]) => [key, redact(entry, mentioned)]),
+  );
+};
+
+/**
+ * The message without anything hidden, or undefined for a notification about a hidden thread.
+ * `titleSearches` maps the id of each list request that filters by title to its cursor. The
+ * server's total would tell whether a hidden title matched, so those count only what is shown.
+ */
+const filterMessage = (message, blocked, mentioned, titleSearches) => {
   if (Array.isArray(message)) {
-    return message.map((entry) => filterMessage(entry, blocked)).filter(Boolean);
+    return message
+      .map((entry) => filterMessage(entry, blocked, mentioned, titleSearches))
+      .filter(Boolean);
   }
   if (typeof message?.method === "string") {
-    return isAbout(message.params, blocked) ? undefined : message;
+    return isAbout(message.params, blocked) ? undefined : redact(message, mentioned);
   }
-  if (typeof message?.result !== "object" || message.result === null) return message;
-  const { content, ...rest } = message.result;
-  const result = withoutHidden(rest, blocked);
-  let withheld = isAbout(result, blocked);
+  if (typeof message?.result !== "object" || message.result === null) {
+    return redact(message, mentioned);
+  }
+  let withheld = false;
+  const clean = (value) => {
+    const kept = withoutHidden(value, blocked);
+    withheld ||= isAbout(kept, blocked);
+    if (titleSearches.has(message.id) && Array.isArray(kept.threads)) {
+      kept.total = kept.nextCursor ?? titleSearches.get(message.id) + kept.threads.length;
+    }
+    return redact(kept, mentioned);
+  };
+  const { content, structuredContent, ...rest } = message.result;
+  const result = clean(rest);
+  if (structuredContent !== undefined) result.structuredContent = clean(structuredContent);
   if (Array.isArray(content)) {
     result.content = content.map((part) => {
       if (typeof part?.text !== "string") return part;
       let data;
       try {
         data = JSON.parse(part.text);
-      } catch {
-        return part;
-      }
-      if (typeof data !== "object" || data === null) return part;
-      const kept = withoutHidden(data, blocked);
-      withheld ||= isAbout(kept, blocked);
-      return { ...part, text: JSON.stringify(kept) };
+      } catch {}
+      if (typeof data !== "object" || data === null) return redact(part, mentioned);
+      return { ...part, text: JSON.stringify(clean(data)) };
     });
-  } else if (content !== undefined) result.content = content;
+  } else if (content !== undefined) result.content = redact(content, mentioned);
   return { ...message, result: withheld ? refusal(HIDDEN_MESSAGE) : result };
 };
 
-/** Filters one JSON-RPC body. What still names a hidden id is prose, so only the id goes. */
-const filterJson = (text, blocked) => {
-  const spellings = blocked.ids.flatMap((id) => {
-    const encoded = encodeURIComponent(id);
-    let decoded = id;
-    try {
-      decoded = decodeURIComponent(id);
-    } catch {}
-    return [encoded, id, decoded];
-  });
-  const mentions = spellings.filter((id) => text.includes(id));
-  if (mentions.length === 0) return text;
-  const kept = filterMessage(JSON.parse(text), blocked);
-  if (kept === undefined) return undefined;
-  return mentions.reduce((out, id) => out.replaceAll(id, "[hidden thread]"), JSON.stringify(kept));
+/** Filters one JSON-RPC body; undefined when nothing of it may be sent. */
+const filterJson = (text, blocked, titleSearches) => {
+  const mentioned = blocked.threads.filter(({ spellings }) =>
+    spellings.some((id) => text.includes(id)),
+  );
+  if (mentioned.length === 0 && (titleSearches.size === 0 || blocked.threads.length === 0)) {
+    return text;
+  }
+  const kept = filterMessage(JSON.parse(text), blocked, mentioned, titleSearches);
+  return kept && JSON.stringify(kept);
 };
 
-const filterEvent = (event, blocked) => {
+const filterEvent = (event, blocked, titleSearches) => {
   const lines = event.split("\n");
   const data = lines.filter((line) => line.startsWith("data:")).map((line) => line.slice(5));
   if (data.join("").trim() === "") return event;
-  const kept = filterJson(data.join("\n"), blocked);
+  const kept = filterJson(data.join("\n"), blocked, titleSearches);
   if (kept === undefined) return ":";
   return [...lines.filter((line) => !line.startsWith("data:")), `data: ${kept.trim()}`].join("\n");
 };
@@ -340,7 +394,7 @@ const filterEvent = (event, blocked) => {
  * Rewrites the response on its way out: whole JSON bodies, or one server-sent event at a time.
  * `blockedNow` is asked each time, so a thread hidden while a stream is open leaves the stream.
  */
-const filterResponse = (res, blockedNow, withheld) => {
+const filterResponse = (res, blockedNow, withheld, titleSearches) => {
   const { writeHead, write, end } = res;
   const decoder = new (require("node:string_decoder").StringDecoder)("utf8");
   let head;
@@ -399,7 +453,7 @@ const filterResponse = (res, blockedNow, withheld) => {
       .filter((event) => event !== "")
       .map((event) => {
         try {
-          return `${filterEvent(event, blockedNow())}\n\n`;
+          return `${filterEvent(event, blockedNow(), titleSearches)}\n\n`;
         } catch (error) {
           log(`withheld an event it could not check: ${error.message}`);
           return ":\n\n";
@@ -425,7 +479,7 @@ const filterResponse = (res, blockedNow, withheld) => {
     if (isStream()) body = takeEvents(true);
     else {
       try {
-        body = pending.trim() === "" ? pending : (filterJson(pending, blockedNow()) ?? "");
+        body = pending.trim() === "" ? pending : (filterJson(pending, blockedNow(), titleSearches) ?? "");
       } catch (error) {
         log(`withheld a response it could not check: ${error.message}`);
         body = withheld;
@@ -443,7 +497,7 @@ const MAX_BODY_BYTES = 16 * 1024 * 1024;
 const PLAIN_METHODS = /^(?:initialize|ping|server\/discover|(?:tools|prompts|resources|events)\/list|notifications\/.*)$/;
 // Tools that keep working when the database cannot be read: they reach no other thread.
 const PLAIN_TOOLS =
-  /^(?:delegate_task|task_status|task_cancel|orchestrator_capabilities|tool_search|t3_background_wait|t3_submit_output|t3_feedback|t3_theme_\w+|request_secret|send_to_user|(?:html|preview|device|pull_request|ci)_\w+)$/;
+  /^(?:delegate_task|task_status|task_cancel|orchestrator_capabilities|tool_search|t3_background_wait|t3_submit_output|t3_feedback|t3_theme_\w+|request_secret|send_to_user|device_(?:list|screenshot|close)|(?:html|preview|pull_request|ci)_\w+)$/;
 
 /** The tool a message runs; `tool_call` wraps another one. */
 const toolOf = ({ method, params }) => {
@@ -465,7 +519,7 @@ const refusalBody = (messages, batch, message) => {
 
 /** Why the caller may not send this message, if it may not. */
 const reasonToRefuse = (message, blocked) => {
-  if (blocked.ids.length === 0) return undefined;
+  if (blocked.threads.length === 0) return undefined;
   if (message.method === "events/subscribe") {
     return "The user hid threads from agents, and webhook deliveries cannot leave them out. Use events/poll or events/stream instead.";
   }
@@ -510,17 +564,25 @@ const guard = async (server, req, res, body) => {
     // A stream outlives this check, so it is filtered even when nothing is hidden yet.
     const streams = checked.some((message) => message.method === "events/stream");
     if (hiddenRows().length === 0 && !streams) return false;
-    const caller = await callerOf(server, req, checked[0].params?._meta);
-    if (res.destroyed) return true;
+    const meta = checked[0].params?._meta;
+    let caller = await callerOf(server, req, meta);
     const blockedNow = () => blockedFor(caller.thread);
-    // T3 Code turns away a bad credential itself, so it learns nothing here.
-    if (!caller.rejected) {
-      const blocked = blockedNow();
-      const reason = checked.map((message) => reasonToRefuse(message, blocked)).find(Boolean);
-      if (reason) return refuse(reason);
-    }
+    const reasonNow = () =>
+      checked.map((message) => reasonToRefuse(message, blockedNow())).find(Boolean);
+    // A credential revoked since it was cached must get T3 Code's own answer, not a hint from here.
+    if (!caller.rejected && reasonNow()) caller = await callerOf(server, req, meta, { again: true });
+    if (res.destroyed) return true;
+    const reason = caller.rejected ? undefined : reasonNow();
+    // MCP dropped batches in 2025-06-18, so for an older client one refusal answers the whole batch.
+    if (reason) return refuse(reason);
+    const titleSearches = new Map(
+      checked
+        .map((message) => [message.id, toolOf(message)])
+        .filter(([, tool]) => tool?.name === "t3_thread_list" && tool.args?.titleContains)
+        .map(([id, tool]) => [id, Number(tool.args.cursor) || 0]),
+    );
     delete req.headers["accept-encoding"];
-    filterResponse(res, blockedNow, refusalBody(messages, batch, unreadable));
+    filterResponse(res, blockedNow, refusalBody(messages, batch, unreadable), titleSearches);
     return false;
   } catch (error) {
     if (checked.every((message) => PLAIN_TOOLS.test(toolOf(message)?.name ?? ""))) return false;
