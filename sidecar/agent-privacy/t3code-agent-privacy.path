@@ -1,0 +1,8 @@
+[Unit]
+Description=Check the agent-privacy hook when a T3 Code backend starts
+
+[Path]
+PathChanged=%h/.t3/userdata/server-runtime.json
+
+[Install]
+WantedBy=default.target

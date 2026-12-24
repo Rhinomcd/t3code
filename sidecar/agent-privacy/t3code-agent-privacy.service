@@ -1,0 +1,6 @@
+[Unit]
+Description=Warn if T3 Code runs without the agent-privacy hook
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/share/t3code-agent-privacy/check.sh
